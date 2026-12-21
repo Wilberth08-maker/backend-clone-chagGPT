@@ -50,30 +50,111 @@ const toGeminiHistory = (messages) =>
     parts: [{ text: msg.content }],
   }));
 
-// Llama a Gemini, registra finishReason/uso de tokens y avisa si la respuesta se truncó
-const generateReply = async (messages, maxOutputTokens) => {
-  const chat = model.startChat({
+const TRUNCATED_NOTICE =
+  "\n\n> ⚠️ *La respuesta se cortó por alcanzar el límite de longitud. Escribe «continúa» para seguir.*";
+const EMPTY_REPLY = "Lo siento, no pude generar una respuesta para esta solicitud.";
+const ERROR_REPLY =
+  "Lo siento, hubo un error al obtener la respuesta. Por favor, inténtalo de nuevo.";
+
+const startGeminiChat = (messages, maxOutputTokens) =>
+  model.startChat({
     history: toGeminiHistory(messages.slice(0, -1)),
     generationConfig: { temperature: 0.7, maxOutputTokens },
   });
 
-  const result = await chat.sendMessage(messages.at(-1).content);
-  const finishReason = result.response.candidates?.[0]?.finishReason;
-  const usage = result.response.usageMetadata;
+// Registra finishReason/uso de tokens y devuelve el texto extra a añadir (aviso de corte o respuesta vacía)
+const finishNotice = (response, text, maxOutputTokens) => {
+  const finishReason = response.candidates?.[0]?.finishReason;
+  const usage = response.usageMetadata;
 
   console.log(
     `[Gemini] finishReason=${finishReason} | prompt=${usage?.promptTokenCount} | respuesta=${usage?.candidatesTokenCount} | pensamiento=${usage?.thoughtsTokenCount ?? 0} | límite=${maxOutputTokens}`
   );
 
-  let text = result.response.text();
-
   if (finishReason === "MAX_TOKENS") {
     console.warn("[Gemini] Respuesta truncada por límite de tokens".yellow);
-    text +=
-      "\n\n> ⚠️ *La respuesta se cortó por alcanzar el límite de longitud. Escribe «continúa» para seguir.*";
-  } else if (!text.trim()) {
+    return TRUNCATED_NOTICE;
+  }
+  if (!text.trim()) {
     console.warn(`[Gemini] Respuesta vacía (finishReason=${finishReason})`.yellow);
-    text = "Lo siento, no pude generar una respuesta para esta solicitud.";
+    return EMPTY_REPLY;
+  }
+  return "";
+};
+
+// Modo clásico: respuesta completa en un solo JSON
+const generateReply = async (messages, maxOutputTokens) => {
+  const chat = startGeminiChat(messages, maxOutputTokens);
+  const result = await chat.sendMessage(messages.at(-1).content);
+  const text = result.response.text();
+  return text + finishNotice(result.response, text, maxOutputTokens);
+};
+
+// Modo streaming (SSE): envía cada fragmento al cliente en cuanto Gemini lo genera.
+// Eventos: { type: "meta" | "delta" | "done" }. Devuelve el texto completo para guardarlo.
+const streamReply = async (res, messages, maxOutputTokens, meta) => {
+  res.status(200).set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no", // evita que un proxy acumule la respuesta
+  });
+  res.flushHeaders();
+
+  const send = (data) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  // Si el usuario pulsa "detener" o cierra la pestaña, cancelamos la llamada a Gemini
+  const controller = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
+
+  send({ type: "meta", ...meta });
+
+  let text = "";
+  try {
+    // generateContentStream (sin ChatSession) para que cancelar no imprima errores internos del SDK
+    const result = await model.generateContentStream(
+      {
+        contents: toGeminiHistory(messages),
+        generationConfig: { temperature: 0.7, maxOutputTokens },
+      },
+      { signal: controller.signal }
+    );
+    // Evita un "unhandled rejection" si el stream se cancela antes de leer la respuesta final
+    result.response.catch(() => {});
+
+    for await (const chunk of result.stream) {
+      let piece = "";
+      try {
+        piece = chunk.text();
+      } catch {
+        // fragmento sin texto (p. ej. bloqueado por seguridad): se ignora
+      }
+      if (piece) {
+        text += piece;
+        send({ type: "delta", text: piece });
+      }
+    }
+
+    const extra = finishNotice(await result.response, text, maxOutputTokens);
+    if (extra) {
+      text += extra;
+      send({ type: "delta", text: extra });
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      console.warn("[Gemini] Stream cancelado por el cliente".yellow);
+      return text;
+    }
+    console.error("Error en el streaming de Gemini:", error);
+    const extra = text
+      ? "\n\n> ⚠️ *Se interrumpió la respuesta. Inténtalo de nuevo.*"
+      : ERROR_REPLY;
+    text += extra;
+    send({ type: "delta", text: extra });
   }
 
   return text;
@@ -145,12 +226,11 @@ app.put("/api/chats/:id", authenticateToken, async (req, res) => {
       }
     }
 
-    const updatedChat = await updateChat(
-      req.params.id,
-      req.userId,
+    const updatedChat = await updateChat({
+      id: req.params.id,
       messages,
-      title
-    );
+      title,
+    });
     res.json(updatedChat);
   } catch (error) {
     console.error("Error al actualizar el chat:", error);
@@ -172,7 +252,7 @@ app.delete("/api/chats/:id", authenticateToken, async (req, res) => {
 });
 
 app.post("/api/chat", optionalAuth, async (req, res) => {
-  const { chatId, messages: frontendMessages } = req.body;
+  const { chatId, messages: frontendMessages, stream = false } = req.body;
 
   if (
     !frontendMessages ||
@@ -184,99 +264,74 @@ app.post("/api/chat", optionalAuth, async (req, res) => {
       .json({ error: "Se requiere un array de mensajes no vacío." });
   }
 
+  const isAuth = Boolean(req.userId);
+  const maxOutputTokens = isAuth
+    ? MAX_OUTPUT_TOKENS_AUTH
+    : MAX_OUTPUT_TOKENS_GUEST;
   let currentChat = null;
-  let isNewChat = false;
-  let botReply;
+  let isNewChat = !isAuth;
 
-  try {
-    // Si no hay usuario autenticado
-    if (!req.userId) {
-      try {
-        botReply = await generateReply(
-          frontendMessages,
-          MAX_OUTPUT_TOKENS_GUEST
-        );
-      } catch (error) {
-        console.error("Error IA:", error);
-        botReply = "Lo siento, hubo un error al obtener la respuesta.";
-      }
-
-      return res.json({ reply: botReply, chatId: null, isNewChat: true });
-    }
-
-    //  Usuario autenticado
-    if (chatId) {
-      currentChat = await getChatById(chatId, req.userId);
-    }
-
-    if (!currentChat) {
-      isNewChat = true;
-      const title =
-        frontendMessages[0]?.content?.substring(0, 30) || "Nuevo Chat";
-      currentChat = await createChatWithMessages({
-        title,
-        messages: frontendMessages,
-        userId: req.userId,
-      });
-    } else {
-      await updateChat({
-        id: currentChat.id,
-        messages: frontendMessages,
-      });
-    }
+  // 1. Usuario autenticado: obtener o crear el chat y guardar el mensaje del usuario
+  if (isAuth) {
     try {
-      botReply = await generateReply(frontendMessages, MAX_OUTPUT_TOKENS_AUTH);
+      if (chatId) currentChat = await getChatById(chatId, req.userId);
+
+      if (!currentChat) {
+        isNewChat = true;
+        currentChat = await createChatWithMessages({
+          title: frontendMessages[0]?.content?.substring(0, 30) || "Nuevo Chat",
+          messages: frontendMessages,
+          userId: req.userId,
+        });
+      } else {
+        await updateChat({ id: currentChat.id, messages: frontendMessages });
+      }
+    } catch (error) {
+      console.error("Error al preparar el chat:", error);
+      return res
+        .status(500)
+        .json({ error: "Hubo un error al procesar tu solicitud." });
+    }
+  }
+
+  const meta = { chatId: currentChat?.id ?? null, isNewChat };
+
+  // 2. Generar la respuesta (streaming SSE o JSON clásico)
+  let botReply;
+  if (stream) {
+    botReply = await streamReply(res, frontendMessages, maxOutputTokens, meta);
+  } else {
+    try {
+      botReply = await generateReply(frontendMessages, maxOutputTokens);
     } catch (error) {
       console.error("Error al llamar a la API de Gemini:", error);
-      botReply =
-        "Lo siento, hubo un error al obtener la respuesta. Por favor, inténtalo de nuevo.";
+      botReply = ERROR_REPLY;
     }
+  }
 
-    const updatedMessages = [
-      ...frontendMessages,
-      { role: "assistant", content: botReply },
-    ];
-
-    await updateChat({
-      id: currentChat.id,
-      messages: updatedMessages,
-    });
-
-    res.json({ reply: botReply, chatId: currentChat.id, isNewChat });
-  } catch (error) {
-    console.error(
-      "Error durante el proceso de chat (posiblemente simulación fallida o lectura/escritura de archivos):",
-      error
-    );
-
-    const fallbackMessage = {
-      role: "assistant",
-      content:
-        "Lo siento, hubo un error interno al procesar tu solicitud (simulado).",
-    };
-
-    if (currentChat) {
+  // 3. Guardar la respuesta del asistente (aunque el usuario la haya detenido a medias)
+  if (currentChat && botReply) {
+    try {
       await updateChat({
         id: currentChat.id,
-        messages: [...frontendMessages, fallbackMessage],
+        messages: [
+          ...frontendMessages,
+          { role: "assistant", content: botReply },
+        ],
       });
-      return res
-        .status(200)
-        .json({ reply: fallbackMessage.content, chatId: currentChat.id });
+    } catch (error) {
+      console.error("Error al guardar la respuesta del asistente:", error);
     }
+  }
 
-    // Si no hay chat, crea uno con el error
-    const title =
-      frontendMessages[0]?.content?.substring(0, 30) || "Error Chat";
-    const fallbackChat = await createChatWithMessages({
-      title,
-      messages: [frontendMessages[0], fallbackMessage].filter(Boolean),
-      userId: req.userId || null,
-    });
-
-    res
-      .status(200)
-      .json({ reply: fallbackMessage.content, chatId: fallbackChat.id });
+  // 4. Cerrar la respuesta
+  if (stream) {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: "done" })}\n\n`);
+      res.end();
+    }
+  } else {
+    res.json({ reply: botReply, ...meta });
   }
 });
 
