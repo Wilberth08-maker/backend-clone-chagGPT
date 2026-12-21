@@ -11,7 +11,9 @@ Backend para una aplicación de chat tipo ChatGPT, construido con ExpressJS, Pri
 - **JWT** — Autenticación segura con tokens
 - **bcrypt** — Hashing de contraseñas
 - **Google Generative AI (Gemini)** — Generación de respuestas tipo IA
-- **Railway** — Despliegue en nube
+- **Server-Sent Events (SSE)** — Streaming de respuestas en tiempo real
+- **Vercel** — Despliegue en nube
+- **Neon** — PostgreSQL serverless en la nube
 
 ## 🧱 Estructura del Proyecto
 
@@ -31,9 +33,11 @@ my-backend/
 - Autenticación con JWT y verificación con middlewares
 - Middleware opcional para rutas públicas con token no obligatorio
 - Persistencia de usuarios y chats con Prisma + PostgreSQL
-- Generación de respuestas tipo IA con Google Gemini (`gemini-1.5-flash`)
+- Generación de respuestas tipo IA con Google Gemini (`gemini-2.5-flash`)
+- Streaming de respuestas con SSE (`generateContentStream`) y cancelación desde el cliente
+- Registro de `finishReason` y uso de tokens para detectar respuestas truncadas
 - Rutas RESTful: `POST`, `GET`, `DELETE`, `PUT`
-- Despliegue en Railway con variables de entorno seguras
+- Despliegue en Vercel con variables de entorno seguras
 
 ## 🔐 Seguridad
 
@@ -47,10 +51,10 @@ my-backend/
 ```js
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
 ```
 
-La API de Gemini se utiliza para generar respuestas simuladas tipo ChatGPT, integradas en el flujo de conversación.
+La API de Gemini genera las respuestas tipo ChatGPT. Con `stream: true`, el endpoint `POST /api/chat` las envía fragmento a fragmento mediante Server-Sent Events, y sin él responde con un JSON completo.
 
 ## 📦 Instalación
 
@@ -63,7 +67,7 @@ npm run dev
 
 ## 🌐 Despliegue
 
-Este backend está desplegado en Railway con variables de entorno seguras.  
+Este backend está desplegado en Vercel con variables de entorno seguras, y la base de datos PostgreSQL en Neon.  
 La API está protegida con JWT y expone rutas REST para autenticación y gestión de chats.
 
 ## 📄 Frontend

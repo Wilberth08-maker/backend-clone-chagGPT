@@ -4,7 +4,6 @@ require("dotenv").config();
 // 2. Importar módulos necesarios
 const express = require("express");
 const cors = require("cors");
-// const OpenAI = require('openai');
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const fs = require("fs").promises;
 const path = require("path");
