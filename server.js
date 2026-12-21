@@ -38,6 +38,47 @@ app.use("/api/auth", authRoutes); // Rutas de autenticación
 const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
 const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
 
+// Límites de salida: gemini-2.5-flash genera respuestas largas (LaTeX, código),
+// con límites bajos Gemini corta la respuesta con finishReason = MAX_TOKENS.
+const MAX_OUTPUT_TOKENS_GUEST = 2048;
+const MAX_OUTPUT_TOKENS_AUTH = 8192;
+
+// Convierte el historial del frontend al formato de Gemini
+const toGeminiHistory = (messages) =>
+  messages.map((msg) => ({
+    role: msg.role === "user" ? "user" : "model",
+    parts: [{ text: msg.content }],
+  }));
+
+// Llama a Gemini, registra finishReason/uso de tokens y avisa si la respuesta se truncó
+const generateReply = async (messages, maxOutputTokens) => {
+  const chat = model.startChat({
+    history: toGeminiHistory(messages.slice(0, -1)),
+    generationConfig: { temperature: 0.7, maxOutputTokens },
+  });
+
+  const result = await chat.sendMessage(messages.at(-1).content);
+  const finishReason = result.response.candidates?.[0]?.finishReason;
+  const usage = result.response.usageMetadata;
+
+  console.log(
+    `[Gemini] finishReason=${finishReason} | prompt=${usage?.promptTokenCount} | respuesta=${usage?.candidatesTokenCount} | pensamiento=${usage?.thoughtsTokenCount ?? 0} | límite=${maxOutputTokens}`
+  );
+
+  let text = result.response.text();
+
+  if (finishReason === "MAX_TOKENS") {
+    console.warn("[Gemini] Respuesta truncada por límite de tokens".yellow);
+    text +=
+      "\n\n> ⚠️ *La respuesta se cortó por alcanzar el límite de longitud. Escribe «continúa» para seguir.*";
+  } else if (!text.trim()) {
+    console.warn(`[Gemini] Respuesta vacía (finishReason=${finishReason})`.yellow);
+    text = "Lo siento, no pude generar una respuesta para esta solicitud.";
+  }
+
+  return text;
+};
+
 // --- Rutas de la API para la gestión de chats ---
 
 // GET
@@ -150,18 +191,11 @@ app.post("/api/chat", optionalAuth, async (req, res) => {
   try {
     // Si no hay usuario autenticado
     if (!req.userId) {
-      const chat = model.startChat({
-        history: frontendMessages.slice(0, -1).map((msg) => ({
-          role: msg.role === "user" ? "user" : "model",
-          parts: [{ text: msg.content }],
-        })),
-        generationConfig: { temperature: 0.7, maxOutputTokens: 256 },
-      });
-
-      const lastUserMessage = frontendMessages.at(-1);
       try {
-        const result = await chat.sendMessage(lastUserMessage.content);
-        botReply = result.response.text();
+        botReply = await generateReply(
+          frontendMessages,
+          MAX_OUTPUT_TOKENS_GUEST
+        );
       } catch (error) {
         console.error("Error IA:", error);
         botReply = "Lo siento, hubo un error al obtener la respuesta.";
@@ -191,21 +225,9 @@ app.post("/api/chat", optionalAuth, async (req, res) => {
       });
     }
     try {
-      const chat = model.startChat({
-        history: frontendMessages.slice(0, -1).map((msg) => ({
-          role: msg.role === "user" ? "user" : "model",
-          parts: [{ text: msg.content }],
-        })),
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 768,
-        },
-      });
-      const lastUserMessage = frontendMessages.at(-1);
-      const result = await chat.sendMessage(lastUserMessage.content);
-      botReply = result.response.text();
+      botReply = await generateReply(frontendMessages, MAX_OUTPUT_TOKENS_AUTH);
     } catch (error) {
-      console.error("Error al llamar a la API de OpenAI:", error);
+      console.error("Error al llamar a la API de Gemini:", error);
       botReply =
         "Lo siento, hubo un error al obtener la respuesta. Por favor, inténtalo de nuevo.";
     }
